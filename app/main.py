@@ -1,0 +1,161 @@
+"""FastAPI application: public health/version, authenticated solve submission.
+
+Routes (and nothing else) for this first deployment:
+
+* ``GET  /health``        public liveness/readiness, never runs an optimization
+* ``GET  /version``       public service and solver-model versions
+* ``POST /solve``         bearer-authenticated, returns ``202`` with a job id
+* ``GET  /jobs/{job_id}`` bearer-authenticated, queued/running/completed/failed
+
+No CORS middleware exists on purpose: browsers must never call this service
+directly, because the API key belongs to the calling backend.
+"""
+
+from __future__ import annotations
+
+import hmac
+import logging
+from contextlib import asynccontextmanager
+
+import ortools
+from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+
+from app import solver
+from app.config import Settings
+from app.jobs import JobCapacityError, JobManager
+from app.schemas import (
+    API_VERSION,
+    SUPPORTED_RULE_TYPES,
+    SUPPORTED_SCHEMA_VERSIONS,
+    HealthResponse,
+    JobResponse,
+    SolveAcceptedResponse,
+    SolveRequest,
+    VersionResponse,
+)
+
+SERVICE_NAME = "classroomallocation-solver"
+
+bearer_scheme = HTTPBearer(
+    auto_error=False,
+    description=(
+        "Solver API key issued to the calling backend. Send "
+        "`Authorization: Bearer <SOLVER_API_KEY>`. Browser clients must never hold it."
+    ),
+)
+
+
+def require_api_key(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+) -> None:
+    """Constant-time API-key check for service-to-service calls."""
+    expected = request.app.state.settings.solver_api_key
+    supplied = credentials.credentials if credentials is not None else ""
+    if not supplied or not hmac.compare_digest(
+        supplied.encode("utf-8"), expected.encode("utf-8")
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing or invalid API key.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+def create_app(
+    settings: Settings | None = None, job_manager: JobManager | None = None
+) -> FastAPI:
+    """Build the application. ``SOLVER_API_KEY`` is required at startup."""
+    resolved = settings or Settings.from_env()
+    logging.basicConfig(level=getattr(logging, resolved.log_level, logging.INFO))
+
+    owns_manager = job_manager is None
+    manager = job_manager or JobManager(
+        time_limit_seconds=resolved.solver_time_limit_seconds,
+        max_concurrent_jobs=resolved.solver_max_concurrent_jobs,
+        job_ttl_seconds=resolved.job_ttl_seconds,
+        max_pending_jobs=resolved.job_max_pending,
+        random_seed=resolved.solver_random_seed,
+        search_workers=resolved.solver_search_workers,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        yield
+        if owns_manager:
+            manager.close()
+
+    app = FastAPI(
+        title="ClassRoomAllocation Solver API",
+        summary="Joint CP-SAT classroom allocation service",
+        version=f"{API_VERSION} (model {solver.MODEL_VERSION})",
+        lifespan=lifespan,
+    )
+    app.state.settings = resolved
+    app.state.job_manager = manager
+
+    @app.get("/health", response_model=HealthResponse, tags=["service"])
+    def health() -> HealthResponse:
+        """Liveness/readiness probe. Runs no optimization and exposes no config."""
+        return HealthResponse(status="ok", service=SERVICE_NAME)
+
+    @app.get("/version", response_model=VersionResponse, tags=["service"])
+    def version() -> VersionResponse:
+        """Service, API and solver-model versions."""
+        return VersionResponse(
+            service=SERVICE_NAME,
+            api_version=API_VERSION,
+            solver_model_version=solver.MODEL_VERSION,
+            ortools_version=ortools.__version__,
+            supported_schema_versions=list(SUPPORTED_SCHEMA_VERSIONS),
+            supported_rule_types=list(SUPPORTED_RULE_TYPES),
+        )
+
+    @app.post(
+        "/solve",
+        response_model=SolveAcceptedResponse,
+        status_code=status.HTTP_202_ACCEPTED,
+        dependencies=[Depends(require_api_key)],
+        tags=["solve"],
+    )
+    def submit_solve(problem: SolveRequest) -> SolveAcceptedResponse:
+        """Validate the problem, enqueue a solve job and return its id."""
+        try:
+            job_id = manager.submit(problem)
+        except JobCapacityError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Solver capacity exhausted: {exc}",
+                headers={"Retry-After": "5"},
+            ) from exc
+        return SolveAcceptedResponse(job_id=job_id, status="queued", status_url=f"/jobs/{job_id}")
+
+    @app.get(
+        "/jobs/{job_id}",
+        response_model=JobResponse,
+        dependencies=[Depends(require_api_key)],
+        tags=["solve"],
+        responses={404: {"description": "Unknown or expired job id"}},
+    )
+    def get_job(job_id: str) -> JobResponse:
+        """Current job state; includes the solver result only when completed."""
+        snapshot = manager.get(job_id)
+        if snapshot is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Unknown or expired job id.",
+            )
+        return JobResponse(
+            job_id=snapshot.job_id,
+            status=snapshot.status,
+            created_at=snapshot.created_at,
+            updated_at=snapshot.updated_at,
+            result=snapshot.result,
+            error=snapshot.error,
+        )
+
+    return app
+
+
+app = create_app()
