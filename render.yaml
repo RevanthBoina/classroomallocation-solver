@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: classroomallocation-solver
+    runtime: python
+    region: singapore
+    # Render compute plan ID (1 CPU / 2 GB RAM; legacy name "standard").
+    # Checked against the Blueprint spec and compute-plan docs in December 2026.
+    plan: 1c-2g
+    # Job state is in memory: exactly one instance and one Uvicorn worker.
+    numInstances: 1
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /health
+    autoDeployTrigger: commit
+    envVars:
+      # Secret: enter the value in the Render dashboard, never in this file.
+      - key: SOLVER_API_KEY
+        sync: false
+      - key: SOLVER_TIME_LIMIT_SECONDS
+        value: "60"
+      - key: SOLVER_MAX_CONCURRENT_JOBS
+        value: "1"
+      - key: JOB_TTL_SECONDS
+        value: "3600"
