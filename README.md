@@ -20,8 +20,14 @@ app/
   jobs.py      bounded in-process job manager running CP-SAT off the event loop
   main.py      FastAPI routes, bearer API-key dependency, health/version
 tests/
-  test_api.py      endpoints, auth, job lifecycle, error contract
-  test_solver.py   deterministic CP-SAT fixtures (feasible, conflicting, infeasible)
+  test_api.py        endpoints, auth, job lifecycle, error contract, request limits
+  test_config.py     environment parsing and fail-fast startup contract
+  test_deployment.py Render Blueprint, dependency and secret-hygiene contract
+  test_solver.py     deterministic CP-SAT fixtures, guards and status reporting
+render.yaml          Render Blueprint: one instance, one worker, health check
+.env.example         documented template; never contains a real secret
+requirements.txt   runtime dependencies only (what Render installs)
+requirements-dev.txt  runtime + test dependencies for local development
 ```
 
 ## Local run
@@ -31,10 +37,15 @@ Python 3.12 (see `.python-version`) is what Render uses. Install and start:
 ```bash
 python -m venv .venv
 # Activate the virtual environment for your OS.
-python -m pip install -r requirements.txt
+python -m pip install -r requirements-dev.txt
 # Set SOLVER_API_KEY in the local shell before starting the service.
 uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
+
+`requirements.txt` contains only what the service needs at runtime; Render installs
+exactly that. `requirements-dev.txt` adds `pytest` and `httpx` for local work.
+`.env.example` lists every variable with empty or default values — copy what you need into
+your shell (the app reads the real environment and never loads a `.env` file).
 
 `SOLVER_API_KEY` is mandatory: the application refuses to start without it. Use any
 throwaway value locally, for example by exporting a random string in your shell — never
@@ -45,6 +56,10 @@ Run the tests with:
 ```bash
 python -m pytest
 ```
+
+The suite needs no network, no Render account and no live deployment: it builds the same
+application object `uvicorn` serves and exercises the HTTP contract through
+`TestClient`.
 
 ## Environment variables
 
@@ -57,7 +72,13 @@ python -m pytest
 | `SOLVER_RANDOM_SEED` | no | `0` | CP-SAT random seed. |
 | `JOB_TTL_SECONDS` | no | `3600` | How long completed/failed job records are retained. |
 | `JOB_MAX_PENDING` | no | `32` | Maximum queued + running jobs; beyond this `POST /solve` returns `503`. |
-| `LOG_LEVEL` | no | `INFO` | Root logging level. |
+| `JOB_MAX_RETAINED` | no | `256` | Finished jobs kept for polling; the oldest are evicted beyond this. |
+| `MAX_REQUEST_BYTES` | no | `8388608` | Bodies larger than this are rejected with `413` before parsing. |
+| `SOLVER_MAX_CANDIDATES` | no | `1500000` | Ceiling on `(session, window, room)` placements; a larger problem returns `UNKNOWN` instead of exhausting memory. |
+| `LOG_LEVEL` | no | `INFO` | Root logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`). An invalid value stops startup. |
+
+Every value is validated at startup: a missing secret, an unparsable number or an
+out-of-range limit stops the process with one clear message instead of degrading later.
 
 ## API contract
 
@@ -87,9 +108,21 @@ curl -s -X POST http://127.0.0.1:8000/solve \
 curl -s http://127.0.0.1:8000/jobs/<job_id> -H "Authorization: Bearer $SOLVER_API_KEY"
 ```
 
-`422` means the payload is malformed (shape, duplicate ids, broken references or an
-unsupported rule type). `503` means the bounded job queue is full. An impossible but
-well-formed problem is **not** an error: the job completes with `status: "INFEASIBLE"`.
+Every error body carries FastAPI's `detail` plus a stable `code`, so the calling backend
+can branch on the code instead of parsing prose:
+
+| Status | `code` | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing, malformed or wrong bearer key (also sends `WWW-Authenticate: Bearer`). |
+| `404` | `not_found` | Unknown, expired or evicted job id. |
+| `405` | `method_not_allowed` | The route exists but not for that method. |
+| `413` | `payload_too_large` | Body above `MAX_REQUEST_BYTES`; rejected before it is buffered or parsed. |
+| `422` | `validation_error` | Malformed payload: shape, duplicate ids, broken references, unsupported rule type or bad rule parameters. The body lists `type`, `loc` and `msg` only and never echoes the submitted values. |
+| `500` | `internal_error` | Unexpected failure. Details are logged, never returned. |
+| `503` | `service_unavailable` | Queue full or shutting down; `Retry-After: 5` is returned. |
+
+An impossible but well-formed problem is **not** an error: the job completes with
+`status: "INFEASIBLE"` and empty `assignments`.
 
 ## Scheduling request
 
@@ -200,8 +233,8 @@ operation needs new code, tests and a versioned release.
 | `OPTIMAL` | A complete valid timetable was found, and every declared priority tier was proven optimal. |
 | `FEASIBLE` | A complete valid timetable was found; at least one tier was not proven optimal within the time limit. |
 | `INFEASIBLE` | No timetable satisfies every hard constraint. `assignments` is empty. |
-| `UNKNOWN` | The solver stopped without a usable answer. `assignments` is empty. |
-| `MODEL_INVALID` | CP-SAT rejected the model. `assignments` is empty. |
+| `UNKNOWN` | The solver stopped without a usable answer — the time limit ran out, an optional rule could not be applied within its guard, or the problem exceeded `SOLVER_MAX_CANDIDATES`. `assignments` is empty. |
+| `MODEL_INVALID` | CP-SAT rejected the built model. `assignments` is empty and `diagnostics.issues` carries CP-SAT's own validation message, truncated. |
 
 Only `OPTIMAL` and `FEASIBLE` can carry assignments, and they always carry one entry
 per requested session. `tier_objectives` reports, per tier, the rules it contained, its
@@ -224,11 +257,30 @@ AI fallback: `INFEASIBLE` and `UNKNOWN` are honest outcomes.
 
 ## Known limitations of this first deployment
 
-- **Jobs are volatile.** `app/jobs.py` keeps them in process memory, so a restart or
-  redeploy loses queued, running and retained job records. Run exactly one instance and
-  one Uvicorn worker. Do not describe this service as durably queued.
+- **Jobs are volatile, and that is enforced by configuration.** `app/jobs.py` keeps them
+  in process memory, so a restart or redeploy loses queued, running and retained job
+  records. `render.yaml` therefore pins `numInstances: 1` and the start command pins
+  `--workers 1`; scaling out would split the registry and make job ids flap between
+  instances. Do not describe this service as durably queued, and do not raise either
+  value without first replacing the registry.
+- Memory is bounded on three sides: `JOB_MAX_PENDING` caps queued plus running jobs,
+  `JOB_MAX_RETAINED` caps finished jobs kept for polling, and `JOB_TTL_SECONDS` expires
+  them. A single request is bounded by `MAX_REQUEST_BYTES` (body) and
+  `SOLVER_MAX_CANDIDATES` (model), so one caller cannot exhaust a 2 GB instance.
+- Status transitions happen under one lock and are idempotent: a job is reported as
+  `queued` → `running` → exactly one of `completed` / `failed`, and a late or duplicated
+  worker callback can never overwrite a result the caller already saw. A solver
+  exception becomes a `failed` job with a generic message; internal details are logged,
+  never returned.
 - The manager interface is intentionally tiny (`submit` / `get` / `close`), so a durable
   queue can replace it without changing the request/response contract.
+- In-flight work is abandoned on shutdown: `SIGTERM` closes the manager
+  (`--timeout-graceful-shutdown 20`), pending jobs stay `queued`/`running` in a process
+  that no longer exists, and callers should resubmit after a redeploy.
+- A request that needs more placements than `SOLVER_MAX_CANDIDATES` is answered with
+  `status: "UNKNOWN"` and an explicit diagnostic. That is a deployment limit, not a
+  statement that the problem is infeasible — no hard constraint is ever relaxed to make
+  a bigger problem fit.
 - Solving happens in-process. Because the search is bounded by
   `SOLVER_TIME_LIMIT_SECONDS`, heavy instances degrade to `FEASIBLE` with an
   unproven optimum rather than running unbounded, and `objective_complete: false` plus
@@ -248,7 +300,7 @@ limit:
 
 | Instance | Rules | Result |
 | --- | --- | --- |
-| 200 sessions, 80 groups, 85 830 candidates | hard faculty cap only | `OPTIMAL`, 10.1 s, 6 955 constraints |
+| 200 sessions, 80 groups, 85 830 candidates | hard faculty cap only | `OPTIMAL`, 10.5 s, 6 955 constraints |
 | 200 sessions | cap + soft capacity waste | `OPTIMAL`, 52.4 s, `objective_value` 500 |
 | 200 sessions, 102 632 variables | cap + travel tier 0 + capacity waste tier 1 | `FEASIBLE` at the 60 s limit: all 200 sessions placed, both tiers reported as unproven with `objective_complete: false` (the exact tier values vary between runs; the statuses do not) |
 | 150 sessions, 60 groups | cap + travel only | `OPTIMAL`, 26.6 s, `objective_value` 0 |
@@ -263,8 +315,10 @@ capacity guarantee for the Render plan.
 
 ## Deploy to Render
 
-`render.yaml` declares one Web Service, already checked against the current Blueprint
-schema:
+`render.yaml` declares one Web Service and is the only deployment definition in the
+repository. It has not been applied to a live Render account from this repository's
+agent session: treat it as a prepared, locally verified Blueprint, not as a verified
+deployment.
 
 | Setting | Value |
 | --- | --- |
@@ -272,10 +326,15 @@ schema:
 | Name | `classroomallocation-solver` |
 | Region | `singapore` |
 | Plan | `1c-2g` (1 CPU / 2 GB; legacy name "standard") |
-| Instances | `1` |
-| Build command | `pip install -r requirements.txt` |
-| Start command | `uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1` |
-| Health check path | `/health` |
+| Instances | `1` (in-memory job registry) |
+| Python version | from `.python-version` (`3.12`) |
+| Build command | `pip install --no-cache-dir -r requirements.txt` |
+| Start command | `uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1 --proxy-headers --forwarded-allow-ips='*' --timeout-graceful-shutdown 20` |
+| Health check path | `/health` (public, runs no optimization) |
+
+The start command binds `0.0.0.0` on Render's injected `$PORT`, keeps a single worker so
+the job registry stays consistent, trusts Render's proxy headers for accurate access logs,
+and allows 20 seconds for a graceful shutdown.
 
 Steps for the repository owner:
 
@@ -287,17 +346,44 @@ Steps for the repository owner:
    backend's region instead if that is closer.
 3. Add the secret `SOLVER_API_KEY` in the Render dashboard (the Blueprint uses
    `sync: false`, so Render prompts for it). Never put the value in `render.yaml`,
-   `.env` committed to Git, source code, logs or README examples.
-4. Deploy. `SOLVER_TIME_LIMIT_SECONDS=60`, `SOLVER_MAX_CONCURRENT_JOBS=1` and
-   `JOB_TTL_SECONDS=3600` come from the Blueprint; the other variables use the defaults
-   above.
-5. Verify `GET /health`, `GET /version`, an authenticated `POST /solve`, then poll
-   `GET /jobs/{job_id}` until it completes. Also confirm an intentionally impossible
-   problem returns `INFEASIBLE` with no assignments.
+   `.env` committed to Git, source code, logs or README examples. Generate a long random
+   value and store it only in Render and in the calling backend's secret store.
+4. Deploy. `LOG_LEVEL`, `SOLVER_TIME_LIMIT_SECONDS=60`, `SOLVER_MAX_CONCURRENT_JOBS=1`,
+   `JOB_TTL_SECONDS=3600`, `JOB_MAX_PENDING=32`, `JOB_MAX_RETAINED=256`,
+   `MAX_REQUEST_BYTES=8388608` and `SOLVER_MAX_CANDIDATES=1500000` come from the
+   Blueprint; the remaining variables use the defaults above.
+5. Verify after the first deploy (these checks are the owner's, not something this
+   repository can perform):
+   - `GET /health` returns `200` with `{"status": "ok", "service": "classroomallocation-solver"}`.
+   - `GET /version` reports `api_version`, `solver_model_version`, `ortools_version`, the
+     schema versions and the rule types.
+   - `POST /solve` without a key returns `401` with `code: "unauthorized"`; with the key it
+     returns `202` and a `job_id`.
+   - `GET /jobs/{job_id}` moves `queued` → `running` → `completed` and returns one
+     assignment per session.
+   - An intentionally impossible problem returns `INFEASIBLE` with empty `assignments`.
+   - A body above `MAX_REQUEST_BYTES` returns `413` and a bad reference returns `422`.
 6. Give the HTTPS service URL and the secret to the ClassRoomAllocation **server-side**
    integration only. The browser must never receive the key.
 
-Python version comes from `.python-version` (`3.12`).
+### Verify the deployment shape locally
+
+The same command Render runs can be exercised on a workstation before deploying:
+
+```bash
+export SOLVER_API_KEY="local-smoke-key" PORT=8123
+uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1 \
+  --proxy-headers --forwarded-allow-ips='*' --timeout-graceful-shutdown 20
+curl -s localhost:8123/health
+curl -s localhost:8123/version
+```
+
+Startup log line (no secrets in it):
+
+```
+starting classroomallocation-solver: model=2.0.0 time_limit=30.0s concurrency=1
+pending=32 retained=256 max_request_bytes=8388608 max_candidates=1500000
+```
 
 ## References studied
 

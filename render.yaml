@@ -8,17 +8,33 @@ services:
     plan: 1c-2g
     # Job state is in memory: exactly one instance and one Uvicorn worker.
     numInstances: 1
-    buildCommand: pip install -r requirements.txt
-    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
+    # Runtime versions come from .python-version (3.12) in the repository root.
+    buildCommand: pip install --no-cache-dir -r requirements.txt
+    # Bind to every interface on the port Render injects. One worker keeps the
+    # in-memory job registry consistent; --proxy-headers trusts Render's proxy so
+    # access logs see the real scheme and client address.
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1 --proxy-headers --forwarded-allow-ips='*' --timeout-graceful-shutdown 20
     healthCheckPath: /health
     autoDeployTrigger: commit
     envVars:
       # Secret: enter the value in the Render dashboard, never in this file.
       - key: SOLVER_API_KEY
         sync: false
+      - key: LOG_LEVEL
+        value: info
       - key: SOLVER_TIME_LIMIT_SECONDS
         value: "60"
       - key: SOLVER_MAX_CONCURRENT_JOBS
         value: "1"
       - key: JOB_TTL_SECONDS
         value: "3600"
+      - key: JOB_MAX_PENDING
+        value: "32"
+      - key: JOB_MAX_RETAINED
+        value: "256"
+      # Refuse oversized JSON bodies before they are buffered (8 MiB).
+      - key: MAX_REQUEST_BYTES
+        value: "8388608"
+      # Refuse problems that would need more placements than a 2 GB instance can hold.
+      - key: SOLVER_MAX_CANDIDATES
+        value: "1500000"

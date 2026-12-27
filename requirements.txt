@@ -1,9 +1,6 @@
-# Runtime
+# Runtime dependencies for the Render web service.
+# Pinned exactly: the same versions run locally and on Render.
 fastapi==0.168.4
 uvicorn==0.58.0
 ortools==9.15.6755
 pydantic==2.14.4
-
-# Tests
-pytest==9.2.0
-httpx==0.29.0

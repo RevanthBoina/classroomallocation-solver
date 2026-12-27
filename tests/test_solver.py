@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import copy
+import time
 
 import pytest
+from ortools.sat.python import cp_model
 from pydantic import ValidationError
 
 from app.schemas import SolveRequest
 from app.solver import (
+    CP_STATUS_NAMES,
     MODEL_VERSION,
+    _validated_model_error,
     _Index,
     _ModelBuilder,
     _build_candidates,
@@ -1191,3 +1195,76 @@ def test_every_tier_reports_its_proven_status(problem_payload):
     ]
     assert [item.rule_id for item in result.penalty_breakdown] == ["travel-cost", "waste"]
     assert all(item.rule_ids for item in result.tier_objectives)
+
+
+# ---------------------------------------------------------------------------
+# Deployment guards: model size, time limit and status reporting
+# ---------------------------------------------------------------------------
+
+
+def test_candidate_limit_refuses_an_oversized_problem(problem_payload):
+    request = SolveRequest.model_validate(problem_payload)
+
+    result = solve(request, max_candidates=2)
+
+    assert result.status == "UNKNOWN"
+    assert result.assignments == []
+    assert result.objective_value is None
+    assert result.solver_metadata.num_candidates == 2
+    assert any("deployment limit" in issue for issue in result.diagnostics.issues)
+    assert "SOLVER_MAX_CANDIDATES" in " ".join(result.diagnostics.issues)
+
+
+def test_a_valid_model_passes_cp_sat_validation(problem_payload):
+    request = SolveRequest.model_validate(problem_payload)
+    index = _Index(request)
+    builder = _ModelBuilder(index, _build_candidates(index, _build_windows(index)))
+    builder.build()
+
+    assert _validated_model_error(builder.model) == ""
+
+
+def test_cp_sat_rejection_is_reported_as_model_invalid(problem_payload, monkeypatch):
+    request = SolveRequest.model_validate(problem_payload)
+    original = cp_model.CpSolver.Solve
+
+    def rejecting_solve(self, model, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003
+        original(self, model, *args, **kwargs)
+        return cp_model.MODEL_INVALID
+
+    monkeypatch.setattr(cp_model.CpSolver, "Solve", rejecting_solve)
+
+    result = solve(request)
+
+    assert result.status == "MODEL_INVALID"
+    assert result.assignments == []
+    assert result.objective_value is None
+    assert result.diagnostics.solver_status == "MODEL_INVALID"
+
+
+def test_only_contract_statuses_are_ever_reported():
+    assert CP_STATUS_NAMES == {"OPTIMAL", "FEASIBLE", "INFEASIBLE", "UNKNOWN", "MODEL_INVALID"}
+
+
+def test_time_limit_is_respected_even_when_it_is_tiny(problem_payload):
+    request = SolveRequest.model_validate(problem_payload)
+
+    started = time.perf_counter()
+    result = solve(request, time_limit_seconds=0.05)
+    elapsed = time.perf_counter() - started
+
+    assert result.status in CP_STATUS_NAMES
+    assert elapsed < 10
+    assert (result.status in {"OPTIMAL", "FEASIBLE"}) or result.assignments == []
+
+
+def test_hard_rules_are_constraints_not_penalties(problem_payload):
+    problem_payload["sessions"] = [problem_payload["sessions"][1]]
+    payload = _travel_payload(problem_payload, second_slot="t2", with_time_rule=True)
+
+    result = _run(payload)
+
+    # A violated hard rule can only be infeasible; it never becomes a soft penalty.
+    assert result.status == "INFEASIBLE"
+    assert result.objective_value is None
+    assert result.penalty_breakdown == []

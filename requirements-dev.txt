@@ -1,0 +1,6 @@
+# Local development and test dependencies.
+# The Render build only installs requirements.txt, so test tools never ship.
+-r requirements.txt
+
+pytest==9.2.0
+httpx==0.29.0
