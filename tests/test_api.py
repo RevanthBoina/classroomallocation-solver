@@ -283,3 +283,62 @@ def test_malformed_slot_range_is_rejected(client, problem_payload):
 
     assert response.status_code == 422
     assert "end_minute" in response.text
+
+
+def test_version_lists_the_new_rule_types(client):
+    body = client.get("/version").json()
+
+    assert "room_continuity" in body["supported_rule_types"]
+    assert "travel_time_feasibility" in body["supported_rule_types"]
+
+
+def test_travel_rule_without_a_full_matrix_is_rejected(client, problem_payload):
+    problem_payload["constraints"] = [
+        {
+            "id": "rule-1",
+            "category_id": "movement",
+            "type": "travel_minimization",
+            "classification": "soft",
+            "weight": 1,
+        }
+    ]
+
+    response = client.post("/solve", json=problem_payload, headers=AUTH)
+
+    assert response.status_code == 422
+    assert "complete directed matrix" in response.text
+
+
+def test_job_result_reports_tiers_and_objective_completeness(client, problem_payload):
+    problem_payload["sessions"] = [problem_payload["sessions"][1]]
+    problem_payload["constraints"] = [
+        {
+            "id": "tier-0",
+            "category_id": "first",
+            "type": "session_room_restriction",
+            "classification": "soft",
+            "weight": 1,
+            "tier": 0,
+            "parameters": {"room_ids": ["room-b"]},
+        },
+        {
+            "id": "tier-1",
+            "category_id": "second",
+            "type": "session_room_restriction",
+            "classification": "soft",
+            "weight": 50,
+            "tier": 1,
+            "parameters": {"room_ids": ["room-a"]},
+        },
+    ]
+
+    response = client.post("/solve", json=problem_payload, headers=AUTH)
+    result = wait_for_job(client, response.json()["job_id"])["result"]
+
+    assert result["status"] in {"OPTIMAL", "FEASIBLE"}
+    assert result["objective_complete"] is True
+    assert result["skipped_objectives"] == []
+    assert [item["tier"] for item in result["tier_objectives"]] == [0, 1]
+    assignment = result["assignments"][0]
+    assert assignment["enrollment"] == 20
+    assert assignment["required_capacity"] == 20

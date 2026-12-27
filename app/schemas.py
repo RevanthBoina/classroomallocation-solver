@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 
 SUPPORTED_SCHEMA_VERSIONS: tuple[str, ...] = ("1.0",)
 API_VERSION = "v1"
+MAX_RULE_TIER = 9
 
 Identifier = Annotated[str, StringConstraints(min_length=1, max_length=128, strip_whitespace=True)]
 
@@ -55,7 +56,7 @@ class Room(_Base):
     equipment: list[Identifier] = Field(default_factory=list)
     location_id: Identifier | None = Field(
         default=None,
-        description="Institution-defined location granularity used for travel costs.",
+        description="Institution-defined location granularity used by travel rules.",
     )
     unavailable_slot_ids: list[Identifier] = Field(default_factory=list)
 
@@ -66,13 +67,41 @@ class Faculty(_Base):
 
 
 class StudentGroup(_Base):
+    """A cohort of students that attends sessions together.
+
+    ``student_ids`` is the authoritative membership when supplied: the room
+    capacity a session needs and the conflicts between partially overlapping
+    cohorts (electives) are both computed from it. Without it the group is an
+    opaque cohort of ``student_count`` students.
+    """
+
     id: Identifier
     student_count: int = Field(ge=0)
+    student_ids: list[Identifier] = Field(
+        default_factory=list,
+        description="Authoritative member list; when present it overrides student_count.",
+    )
     unavailable_slot_ids: list[Identifier] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _membership_is_consistent(self) -> StudentGroup:
+        _reject_duplicates(self.student_ids, f"student group '{self.id}' student_ids")
+        if self.student_ids and len(self.student_ids) != self.student_count:
+            raise ValueError(
+                f"student group '{self.id}' declares {len(self.student_ids)} student_ids but "
+                f"student_count {self.student_count}; the authoritative membership list must "
+                "match student_count"
+            )
+        return self
 
 
 class RoomRequirements(_Base):
-    """Data-driven room eligibility for one session."""
+    """Data-driven room eligibility for one session.
+
+    ``minimum_capacity`` is a declared floor (for example extra space an
+    institution wants beyond headcount). The solver always also requires room
+    capacity for the session's actual enrollment.
+    """
 
     minimum_capacity: int = Field(default=0, ge=0)
     allowed_room_types: list[Identifier] = Field(default_factory=list)
@@ -110,11 +139,16 @@ class FixedReservation(_Base):
 
 
 class TravelCost(_Base):
-    """Directed travel cost between two institution-defined locations."""
+    """Directed travel between two institution-defined locations.
+
+    ``minutes`` is the shortest time needed to move; it drives travel-time
+    feasibility. ``cost`` is the policy penalty used by optimization.
+    """
 
     from_location_id: Identifier
     to_location_id: Identifier
-    cost: int = Field(ge=0)
+    cost: int = Field(default=0, ge=0)
+    minutes: int = Field(default=0, ge=0, le=1440)
 
 
 # ---------------------------------------------------------------------------
@@ -158,6 +192,35 @@ class _MaxSessionsParameters(_Base):
     max_sessions: int = Field(ge=0)
 
 
+class _RoomContinuityParameters(_Base):
+    """Which sessions must (or should) stay in the same room.
+
+    ``pattern`` says *when* continuity matters and ``unit`` says *which sessions*
+    belong together:
+
+    ``series``      all sessions of a unit use at most ``max_rooms`` rooms.
+    ``same_day``    per day, all sessions of a unit use at most ``max_rooms`` rooms.
+    ``consecutive`` a unit's back-to-back sessions share one room
+                    (``unit`` must be a resource, ``max_rooms`` must be 1).
+    """
+
+    pattern: Literal["series", "same_day", "consecutive"]
+    unit: Literal["session_scope", "series", "course", "student_group", "faculty"] = "series"
+    max_rooms: int = Field(default=1, ge=1, le=128)
+
+    @model_validator(mode="after")
+    def _consistent(self) -> _RoomContinuityParameters:
+        if self.pattern == "consecutive":
+            if self.unit not in ("student_group", "faculty"):
+                raise ValueError(
+                    "pattern 'consecutive' needs unit 'student_group' or 'faculty', "
+                    f"not '{self.unit}'"
+                )
+            if self.max_rooms != 1:
+                raise ValueError("pattern 'consecutive' requires max_rooms = 1")
+        return self
+
+
 # Executable rule types. ``category_id`` on a rule is institution-defined
 # metadata and never changes solver behaviour; only ``type`` does.
 _SPECS: dict[str, tuple[type[_Base], frozenset[str]]] = {
@@ -168,11 +231,25 @@ _SPECS: dict[str, tuple[type[_Base], frozenset[str]]] = {
     "faculty_max_sessions_per_day": (_MaxSessionsParameters, frozenset({"hard"})),
     "student_group_max_sessions_per_day": (_MaxSessionsParameters, frozenset({"hard"})),
     "series_same_room": (_NoParameters, frozenset({"hard", "soft"})),
+    "room_continuity": (_RoomContinuityParameters, frozenset({"hard", "soft"})),
     "room_capacity_waste": (_NoParameters, frozenset({"soft"})),
     "travel_minimization": (_NoParameters, frozenset({"soft"})),
+    "travel_time_feasibility": (_NoParameters, frozenset({"hard"})),
 }
 
 SUPPORTED_RULE_TYPES: tuple[str, ...] = tuple(sorted(_SPECS))
+TRAVEL_RULE_TYPES: frozenset[str] = frozenset({"travel_minimization", "travel_time_feasibility"})
+
+
+#: rule type -> supported classifications, used to keep the solver registry in sync.
+RULE_CLASSIFICATIONS: dict[str, frozenset[str]] = {
+    name: classifications for name, (_, classifications) in _SPECS.items()
+}
+
+
+def rule_spec(rule_type: str) -> tuple[type[_Base], frozenset[str]]:
+    """Registry lookup used by the solver instead of per-type conditionals."""
+    return _SPECS[rule_type]
 
 
 class Constraint(_Base):
@@ -189,6 +266,12 @@ class Constraint(_Base):
     weight: int | None = Field(
         default=None,
         description="Integer weight for soft rules; the objective is minimised.",
+    )
+    tier: int = Field(
+        default=0,
+        ge=0,
+        le=MAX_RULE_TIER,
+        description="Soft-rule priority tier: tier 0 is optimised first, then tier 1, ...",
     )
 
     @field_validator("type")
@@ -211,11 +294,16 @@ class Constraint(_Base):
         if self.classification == "soft":
             if self.weight is None or self.weight < 1:
                 raise ValueError(f"soft rule '{self.id}' requires an integer 'weight' >= 1")
-        elif self.weight is not None:
-            raise ValueError(
-                f"hard rule '{self.id}' must not declare a 'weight'; hard rules are enforced "
-                "as constraints, never as objective penalties"
-            )
+        else:
+            if self.weight is not None:
+                raise ValueError(
+                    f"hard rule '{self.id}' must not declare a 'weight'; hard rules are enforced "
+                    "as constraints, never as objective penalties"
+                )
+            if self.tier:
+                raise ValueError(
+                    f"hard rule '{self.id}' must not declare a 'tier'; tiers order soft rules only"
+                )
         try:
             validated = param_model.model_validate(self.parameters)
         except Exception as exc:  # pydantic ValidationError -> compact message
@@ -278,6 +366,10 @@ class SolveRequest(_Base):
         session_ids = _unique_ids(self.sessions, "sessions")
         _unique_ids(self.fixed_reservations, "fixed_reservations")
         _unique_ids(self.constraints, "constraints")
+        _reject_duplicates(
+            [f"{cost.from_location_id}->{cost.to_location_id}" for cost in self.travel_costs],
+            "travel_costs",
+        )
 
         for room in self.rooms:
             _require_subset(room.unavailable_slot_ids, slot_ids, f"room '{room.id}' unavailable slots")
@@ -333,7 +425,45 @@ class SolveRequest(_Base):
             _require_subset(scope.faculty_ids, faculty_ids, f"rule '{rule.id}' scope faculty_ids")
             _require_subset(scope.student_group_ids, group_ids, f"rule '{rule.id}' scope student_group_ids")
 
+        self._require_complete_travel_data()
         return self
+
+    def _require_complete_travel_data(self) -> None:
+        """Travel rules are only accepted together with authoritative travel data.
+
+        A partially supplied matrix would silently look "optimised" while charging
+        nothing for the missing pairs, so it is rejected instead.
+        """
+        travel_rules = [rule for rule in self.constraints if rule.type in TRAVEL_RULE_TYPES]
+        if not travel_rules:
+            return
+
+        missing_location = sorted(room.id for room in self.rooms if room.location_id is None)
+        if missing_location:
+            raise ValueError(
+                "a travel rule is enabled but these rooms have no location_id: "
+                f"{', '.join(missing_location)}"
+            )
+        locations = sorted({room.location_id for room in self.rooms if room.location_id is not None})
+        supplied = {(cost.from_location_id, cost.to_location_id) for cost in self.travel_costs}
+        for cost in self.travel_costs:
+            for endpoint in (cost.from_location_id, cost.to_location_id):
+                if endpoint not in locations:
+                    raise ValueError(
+                        f"travel_costs reference location {endpoint!r} that no room uses"
+                    )
+        missing = [
+            (source, target)
+            for source in locations
+            for target in locations
+            if source != target and (source, target) not in supplied
+        ]
+        if missing:
+            preview = ", ".join(f"{source}->{target}" for source, target in missing[:5])
+            raise ValueError(
+                "travel rules need a complete directed matrix between every location used by "
+                f"rooms; missing {len(missing)} pair(s) including {preview}"
+            )
 
 
 def _unique_ids(items: list[Any], collection: str) -> set[str]:
@@ -346,6 +476,17 @@ def _unique_ids(items: list[Any], collection: str) -> set[str]:
     if duplicates:
         raise ValueError(f"{collection} contains duplicate ids: {', '.join(sorted(set(duplicates)))}")
     return seen
+
+
+def _reject_duplicates(values: list[str], label: str) -> None:
+    seen: set[str] = set()
+    duplicates: set[str] = set()
+    for value in values:
+        if value in seen:
+            duplicates.add(value)
+        seen.add(value)
+    if duplicates:
+        raise ValueError(f"{label} contains duplicate ids: {', '.join(sorted(duplicates))}")
 
 
 def _require_subset(values: list[str], allowed: set[str], label: str) -> None:
@@ -371,6 +512,8 @@ class Assignment(_Base):
     end_minute: int
     faculty_ids: list[str]
     student_group_ids: list[str]
+    enrollment: int = Field(description="Students attending, from authoritative membership.")
+    required_capacity: int = Field(description="Capacity the placed room had to provide.")
 
 
 class PenaltyBreakdownEntry(_Base):
@@ -378,14 +521,26 @@ class PenaltyBreakdownEntry(_Base):
     rule_type: str
     category_id: str
     weight: int
+    tier: int
     violations: int
     weighted_penalty: int
+
+
+class TierObjective(_Base):
+    tier: int
+    rule_ids: list[str]
+    weighted_penalty: int | None = None
+    status: str
 
 
 class Diagnostics(_Base):
     solver_status: str
     presolved_infeasible: bool = False
     issues: list[str] = Field(default_factory=list)
+    cohort_overlaps: list[str] = Field(
+        default_factory=list,
+        description="Partially overlapping cohorts detected from student membership.",
+    )
 
 
 class SolverMetadata(_Base):
@@ -396,6 +551,7 @@ class SolverMetadata(_Base):
     num_candidates: int
     num_variables: int
     num_constraints: int
+    tiers: int = 0
     branches: int | None = None
     conflicts: int | None = None
     wall_time_seconds: float | None = None
@@ -407,8 +563,20 @@ class SolveResult(_Base):
         default_factory=list,
         description="Complete only for OPTIMAL and FEASIBLE; always empty otherwise.",
     )
-    objective_value: int | None = None
+    objective_value: int | None = Field(
+        default=None,
+        description="Weighted sum over all applied soft rules of the returned solution.",
+    )
     penalty_breakdown: list[PenaltyBreakdownEntry] = Field(default_factory=list)
+    tier_objectives: list[TierObjective] = Field(default_factory=list)
+    skipped_objectives: list[str] = Field(
+        default_factory=list,
+        description="Soft rules that could not be applied, with the reason.",
+    )
+    objective_complete: bool = Field(
+        default=True,
+        description="True only when every declared soft rule was fully applied.",
+    )
     diagnostics: Diagnostics
     solver_metadata: SolverMetadata
 
