@@ -66,6 +66,23 @@ MAX_TRAVEL_BLOCKS = 5_000
 # medium models keep the default linearization because it proves optimality sooner.
 LARGE_MODEL_VARIABLES = 20_000
 
+# Default ceiling on (session, window, room) placements. Every candidate becomes a
+# boolean, so this is the main memory lever of the service: a request that would
+# exceed it is refused with an explicit UNKNOWN result instead of exhausting the
+# instance. ``SOLVER_MAX_CANDIDATES`` overrides it.
+MAX_CANDIDATES = 1_500_000
+
+# CP-SAT status names that the API is allowed to report verbatim.
+CP_STATUS_NAMES = frozenset({"OPTIMAL", "FEASIBLE", "INFEASIBLE", "UNKNOWN", "MODEL_INVALID"})
+
+
+class CandidateLimitExceeded(RuntimeError):
+    """The problem needs more placements than this deployment may build."""
+
+    def __init__(self, limit: int) -> None:
+        super().__init__(f"more than {limit} candidate placements")
+        self.limit = limit
+
 
 @dataclass(frozen=True)
 class _Window:
@@ -355,8 +372,17 @@ def _room_eligible(room: Room, session: Session, required_capacity: int) -> bool
     return True
 
 
-def _build_candidates(index: _Index, windows: dict[int, list[_Window]]) -> list[_Candidate]:
-    """Prune (session, window, room) triples that can never be feasible."""
+def _build_candidates(
+    index: _Index,
+    windows: dict[int, list[_Window]],
+    *,
+    limit: int | None = None,
+) -> list[_Candidate]:
+    """Prune (session, window, room) triples that can never be feasible.
+
+    ``limit`` stops the build once that many placements exist, so an oversized
+    request fails fast instead of consuming the instance's memory.
+    """
     conflict_cache: dict[tuple[str, ...], frozenset[str]] = {}
     candidates: list[_Candidate] = []
     for position, session in enumerate(index.sessions):
@@ -394,6 +420,8 @@ def _build_candidates(index: _Index, windows: dict[int, list[_Window]]) -> list[
                     continue
                 if occupied & index.room_blocked.get(room.id, frozenset()):
                     continue
+                if limit is not None and len(candidates) >= limit:
+                    raise CandidateLimitExceeded(limit)
                 candidates.append(_Candidate(position, window, room.id))
     return candidates
 
@@ -1217,6 +1245,15 @@ def _check_registry() -> None:
 _check_registry()
 
 
+def _validated_model_error(model: cp_model.CpModel) -> str:
+    """Return CP-SAT's own model complaint, or an empty string when it is valid."""
+    try:
+        message = model.Validate()
+    except Exception as exc:  # noqa: BLE001 - report, never crash the request
+        return f"validation raised {type(exc).__name__}"
+    return str(message or "")[:500]
+
+
 # ---------------------------------------------------------------------------
 # Solve
 # ---------------------------------------------------------------------------
@@ -1228,13 +1265,35 @@ def solve(
     time_limit_seconds: float = 60.0,
     random_seed: int = 0,
     num_search_workers: int = 1,
+    max_candidates: int | None = MAX_CANDIDATES,
 ) -> SolveResult:
     """Build, solve and decode the single joint CP-SAT model."""
     started = time.perf_counter()
     deadline = started + time_limit_seconds
     index = _Index(problem)
     windows = _build_windows(index)
-    candidates = _build_candidates(index, windows)
+    try:
+        candidates = _build_candidates(index, windows, limit=max_candidates)
+    except CandidateLimitExceeded as exc:
+        return _result(
+            index,
+            status="UNKNOWN",
+            snapshot=None,
+            stages=[],
+            skipped=[],
+            objective_complete=False,
+            issues=[
+                f"this problem needs more than {exc.limit} candidate placements, above the "
+                "deployment limit; nothing was solved. Reduce sessions, allowed start slots or "
+                "rooms, or raise SOLVER_MAX_CANDIDATES on a larger instance."
+            ],
+            presolved=False,
+            started=started,
+            num_candidates=exc.limit,
+            num_variables=0,
+            num_constraints=0,
+            solver=None,
+        )
     issues = _presolve_issues(index, windows, candidates)
 
     if issues:
@@ -1257,6 +1316,23 @@ def solve(
     builder = _ModelBuilder(index, candidates)
     builder.build()
     model = builder.model
+    model_problem = _validated_model_error(model)
+    if model_problem:
+        return _result(
+            index,
+            status="MODEL_INVALID",
+            snapshot=None,
+            stages=[],
+            skipped=list(builder.skipped_soft),
+            objective_complete=False,
+            issues=[f"CP-SAT rejected the model: {model_problem}"],
+            presolved=False,
+            started=started,
+            num_candidates=len(candidates),
+            num_variables=len(model.Proto().variables),
+            num_constraints=len(model.Proto().constraints),
+            solver=None,
+        )
     issues.extend(builder.issues)
     issues.extend(builder.notes)
     # A rule that could not be applied is always visible, never silently dropped.
@@ -1290,20 +1366,28 @@ def solve(
         solver.parameters.linearization_level = 0
     solver.parameters.max_time_in_seconds = max(deadline - time.perf_counter(), 0.05)
 
+    def run_model() -> str:
+        """Solve once and report a CP-SAT status the API contract allows."""
+        raw = solver.StatusName(solver.Solve(model)).upper()
+        if raw not in CP_STATUS_NAMES:
+            issues.append(f"CP-SAT reported the unexpected status {raw!r}; recorded as UNKNOWN")
+            return "UNKNOWN"
+        return raw
+
     tiers = _tier_groups(builder.soft_terms)
     stages: list[TierObjective] = []
     snapshot: _Snapshot | None = None
     status_name = "UNKNOWN"
 
     if not tiers:
-        status_name = solver.StatusName(solver.Solve(model)).upper()
+        status_name = run_model()
         if status_name in ("OPTIMAL", "FEASIBLE"):
             snapshot = _snapshot(builder, solver, index)
     else:
         # Cheap feasibility pass first: a lexicographic stage must never lose an
         # already feasible timetable just because an early tier is hard to optimise.
         solver.parameters.max_time_in_seconds = min(5.0, max(0.1 * time_limit_seconds, 0.5))
-        phase_status = solver.StatusName(solver.Solve(model)).upper()
+        phase_status = run_model()
         if phase_status == "INFEASIBLE":
             return _result(
                 index,
@@ -1350,7 +1434,7 @@ def solve(
             solver.parameters.max_time_in_seconds = max(
                 remaining / (len(ordered_tiers) - tier_number), 0.05
             )
-            stage_status = solver.StatusName(solver.Solve(model)).upper()
+            stage_status = run_model()
             if stage_status in ("OPTIMAL", "FEASIBLE"):
                 tier_value = int(round(solver.ObjectiveValue()))
                 snapshot = _snapshot(builder, solver, index)

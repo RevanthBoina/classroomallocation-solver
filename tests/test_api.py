@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
+from datetime import datetime
 
 import pytest
 from fastapi.testclient import TestClient
 
+import ortools
+
 from app.config import Settings
 from app.jobs import JobManager
-from app.main import create_app
+from app.main import BodySizeLimitMiddleware, create_app
 from app.solver import solve
 
 API_KEY = "test-api-key"
@@ -65,7 +69,10 @@ def test_version_is_public_and_reports_model_version(client):
 
     assert response.status_code == 200
     body = response.json()
+    assert body["service"] == "classroomallocation-solver"
+    assert body["api_version"] == "v1"
     assert body["solver_model_version"]
+    assert body["ortools_version"] == ortools.__version__
     assert body["supported_schema_versions"] == ["1.0"]
     assert "travel_minimization" in body["supported_rule_types"]
     assert API_KEY not in response.text
@@ -342,3 +349,161 @@ def test_job_result_reports_tiers_and_objective_completeness(client, problem_pay
     assignment = result["assignments"][0]
     assert assignment["enrollment"] == 20
     assert assignment["required_capacity"] == 20
+
+
+# ---------------------------------------------------------------------------
+# Deployment-hardening contract
+# ---------------------------------------------------------------------------
+
+
+def test_error_bodies_carry_a_stable_code(client, problem_payload):
+    unauthorized = client.post("/solve", json=problem_payload)
+    assert unauthorized.status_code == 401
+    assert unauthorized.json()["code"] == "unauthorized"
+    assert unauthorized.json()["detail"]
+
+    not_found = client.get("/jobs/missing", headers=AUTH)
+    assert not_found.status_code == 404
+    assert not_found.json()["code"] == "not_found"
+
+    invalid = client.post("/solve", json={"schema_version": "1.0"}, headers=AUTH)
+    assert invalid.status_code == 422
+    assert invalid.json()["code"] == "validation_error"
+    assert isinstance(invalid.json()["detail"], list)
+    assert API_KEY not in invalid.text
+
+
+def test_validation_errors_never_echo_the_submitted_payload(client, problem_payload):
+    marker = "x" * 20_000
+    problem_payload["sessions"][0]["faculty_ids"] = [marker]
+
+    response = client.post("/solve", json=problem_payload, headers=AUTH)
+
+    assert response.status_code == 422
+    assert marker not in response.text
+    assert len(response.text) < 5_000
+    assert response.json()["detail"][0]["msg"]
+
+
+def test_oversized_request_body_is_rejected_before_parsing(problem_payload):
+    settings = Settings(solver_api_key=API_KEY, max_request_bytes=1024)
+    app = create_app(settings, job_manager=JobManager(max_pending_jobs=1))
+    try:
+        with TestClient(app) as client:
+            response = client.post("/solve", json=problem_payload, headers=AUTH)
+
+            assert response.status_code == 413
+            assert response.json()["code"] == "payload_too_large"
+            assert client.get("/health").status_code == 200
+    finally:
+        app.state.job_manager.close()
+
+
+def test_running_job_is_visible_and_health_stays_responsive(problem_payload):
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_solve(problem, **kwargs):  # noqa: ANN001, ANN003
+        started.set()
+        release.wait(timeout=10)
+        return solve(problem, time_limit_seconds=10)
+
+    manager = JobManager(max_concurrent_jobs=1, max_pending_jobs=2, solve_fn=slow_solve)
+    app = create_app(Settings(solver_api_key=API_KEY), job_manager=manager)
+    try:
+        with TestClient(app) as client:
+            job_id = client.post("/solve", json=problem_payload, headers=AUTH).json()["job_id"]
+            assert started.wait(timeout=10)
+
+            running = client.get(f"/jobs/{job_id}", headers=AUTH).json()
+            assert running["status"] == "running"
+            assert running["result"] is None
+            assert client.get("/health").status_code == 200
+
+            release.set()
+            assert wait_for_job(client, job_id)["status"] == "completed"
+    finally:
+        release.set()
+        manager.close()
+
+
+def test_retained_finished_jobs_are_capped(problem_payload):
+    manager = JobManager(max_concurrent_jobs=1, max_pending_jobs=2, max_retained_jobs=2)
+    app = create_app(Settings(solver_api_key=API_KEY), job_manager=manager)
+    try:
+        with TestClient(app) as client:
+            job_ids = []
+            for _ in range(3):
+                response = client.post("/solve", json=problem_payload, headers=AUTH)
+                job_id = response.json()["job_id"]
+                wait_for_job(client, job_id)
+                job_ids.append(job_id)
+
+            assert client.get(f"/jobs/{job_ids[-1]}", headers=AUTH).status_code == 200
+            assert client.get(f"/jobs/{job_ids[0]}", headers=AUTH).status_code == 404
+    finally:
+        manager.close()
+
+
+def test_submitting_after_shutdown_is_refused(problem_payload):
+    manager = JobManager(max_concurrent_jobs=1, max_pending_jobs=1)
+    app = create_app(Settings(solver_api_key=API_KEY), job_manager=manager)
+    manager.close()
+
+    with TestClient(app) as client:
+        response = client.post("/solve", json=problem_payload, headers=AUTH)
+
+    assert response.status_code == 503
+    assert response.json()["code"] == "service_unavailable"
+    assert response.headers["retry-after"] == "5"
+
+
+def test_job_timestamps_are_iso8601_and_ordered(client, problem_payload):
+    response = client.post("/solve", json=problem_payload, headers=AUTH)
+    job = wait_for_job(client, response.json()["job_id"])
+
+    created = datetime.fromisoformat(job["created_at"])
+    updated = datetime.fromisoformat(job["updated_at"])
+    assert created.tzinfo is not None
+    assert updated >= created
+    assert set(job) == {"job_id", "status", "created_at", "updated_at", "result", "error"}
+
+
+def test_a_tiny_time_limit_still_answers(client, problem_payload):
+    problem_payload["time_limit_seconds"] = 0.1
+
+    response = client.post("/solve", json=problem_payload, headers=AUTH)
+    job = wait_for_job(client, response.json()["job_id"])
+
+    assert job["status"] == "completed"
+    assert job["result"]["status"] in {"OPTIMAL", "FEASIBLE", "UNKNOWN", "INFEASIBLE"}
+    assert client.get("/health").status_code == 200
+
+
+def test_chunked_body_without_a_content_length_is_still_capped():
+    sent: list[dict] = []
+
+    async def inner(scope, receive, send):  # noqa: ANN001, ANN202
+        while True:
+            message = await receive()
+            if message["type"] == "http.request" and not message.get("more_body", False):
+                break
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    chunks = [b"a" * 6, b"b" * 6]
+
+    async def receive():  # noqa: ANN202
+        if chunks:
+            chunk = chunks.pop(0)
+            return {"type": "http.request", "body": chunk, "more_body": bool(chunks)}
+        return {"type": "http.disconnect"}
+
+    async def send(message):  # noqa: ANN001, ANN202
+        sent.append(message)
+
+    asyncio.run(BodySizeLimitMiddleware(inner, max_bytes=10)({"type": "http", "headers": []}, receive, send))
+
+    assert sent[0]["type"] == "http.response.start"
+    assert sent[0]["status"] == 413
+    assert b"payload_too_large" in sent[1]["body"]
